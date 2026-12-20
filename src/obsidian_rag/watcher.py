@@ -197,6 +197,8 @@ class NoteEventHandler(FileSystemEventHandler):
             exclude_patterns=self.exclude_patterns,
             config=indexer_config,
         )
+        # the watcher must honour extra_exclude_patterns merged by the indexer
+        self.exclude_patterns = self.indexer.exclude_patterns
 
     def _should_ignore(self, path: Path) -> bool:
         """Check if a path should be ignored based on exclude patterns."""
