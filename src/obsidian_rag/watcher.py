@@ -25,8 +25,15 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 
+try:  # FSEvents drop reporting, see DropAwareEmitter
+    from watchdog.events import EventsLostEvent
+    from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT
+    from watchdog.observers.fsevents import FSEventsEmitter, FSEventsObserver
+except ImportError:  # not macOS, or a watchdog without EventsLostEvent
+    FSEventsEmitter = None
+
 from .config import load_config
-from .indexer import create_embedder, Embedder, VaultIndexer, IndexerConfig
+from .indexer import chunk_markdown, create_embedder, Embedder, VaultIndexer, IndexerConfig
 from .store import VectorStore
 
 # Retry configuration
@@ -50,6 +57,37 @@ DEFAULT_MODEL: Optional[str] = getattr(_config, f"{_config.provider}_model", Non
 DEFAULT_DEBOUNCE = float(os.environ.get("OBSIDIAN_RAG_DEBOUNCE", "2.0"))
 
 logger = logging.getLogger(__name__)
+
+# When a process reads file events too slowly, macOS drops the
+# rest and says so with one event flagged MustScanSubDirs. watchdog's FSEvents
+# emitter ignores that flag, so the changes vanish without a trace. The emitter
+# below turns the flag into watchdog's own EventsLostEvent, and
+# NoteEventHandler.on_events_lost catches up from disk. The same scan runs at
+# start, for changes made while the watcher was not running.
+RESCAN_KEY = "\0rescan"  # debounce key of the catch-up scan; not a file path
+
+if FSEventsEmitter is None:
+    DropAwareObserver = Observer
+else:
+    class DropAwareEmitter(FSEventsEmitter):
+        """FSEvents emitter that reports events dropped by the system."""
+
+        def queue_events(self, timeout, events):
+            if any(e.must_scan_subdirs or e.is_user_dropped or e.is_kernel_dropped for e in events):
+                self.queue_event(EventsLostEvent(self.watch.path, is_directory=True))
+            super().queue_events(timeout, events)
+
+    class DropAwareObserver(FSEventsObserver):
+        """FSEventsObserver that uses DropAwareEmitter."""
+
+        def __init__(self):
+            BaseObserver.__init__(self, DropAwareEmitter, timeout=DEFAULT_OBSERVER_TIMEOUT)
+
+
+def _change_stamp(path: Path) -> float:
+    """Latest change of a file: its content (mtime) or a rename/replace (ctime)."""
+    st = path.stat()
+    return max(st.st_mtime, st.st_ctime)
 
 
 def check_ollama_health(
@@ -318,6 +356,7 @@ class NoteEventHandler(FileSystemEventHandler):
             # Index the file first, then swap its chunks (the
             # original deleted the old chunks before embedding, so a failed
             # or interrupted embedding left the note out of the index).
+            stamp = _change_stamp(path)
             results = self.indexer.index_file(path)
             self.store.delete_by_file(rel_path)
             if results:
@@ -329,6 +368,7 @@ class NoteEventHandler(FileSystemEventHandler):
             self.store.replace_links(
                 rel_path, sorted(self.indexer.file_links(path, self._get_resolver()))
             )
+            self.store.set_file_stamp(rel_path, stamp)
         except Exception as e:
             logger.error(f"Error indexing {rel_path}: {e}")
             # During a retry, let the caller requeue with an incremented attempt
@@ -352,8 +392,67 @@ class NoteEventHandler(FileSystemEventHandler):
         logger.info(f"Removing from index: {rel_path}")
         try:
             self.store.delete_by_file(rel_path)
+            self.store.delete_file_stamp(rel_path)
         except Exception as e:
             logger.error(f"Error removing {rel_path}: {e}")
+
+    def on_events_lost(self, event: FileSystemEvent):
+        """The system dropped file events: catch up from disk."""
+        logger.warning("File events were dropped by the system; rescanning the vault")
+        self.request_rescan()
+
+    def request_rescan(self):
+        """Have the worker compare the vault with the index."""
+        self.debouncer.debounce(RESCAN_KEY, self._rescan)
+
+    def _index_is_current(self, path: Path, rel_path: str) -> bool:
+        """True if the file's chunks in the index match its content, without embedding."""
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        return self.store.has_same_chunks(
+            rel_path, chunk_markdown(content, rel_path, config=self.indexer.config)
+        )
+
+    def _rescan(self):
+        """Queue files changed since they were indexed; drop index entries of deleted files."""
+        if not self.vault_path.is_dir():
+            return
+        indexed = self.store.indexed_files()
+        stamps = self.store.file_stamps()
+        on_disk = set()
+        queued = adopted = removed = 0
+        for path in self.indexer.iter_markdown_files():
+            rel_path = self._get_relative_path(path)
+            on_disk.add(rel_path)
+            try:
+                stamp = _change_stamp(path)
+            except OSError:
+                continue
+            if rel_path in indexed:
+                known = stamps.get(rel_path)
+                if known == stamp:
+                    continue  # indexed in its current state
+                # Indexed by something that keeps no stamps (the CLI, an
+                # unpatched watcher): compare the content instead.
+                if known is None and self._index_is_current(path, rel_path):
+                    self.store.set_file_stamp(rel_path, stamp)
+                    adopted += 1
+                    continue
+            self._resolver_mark(path)
+            self.debouncer.debounce(str(path), self._index_file, path)
+            queued += 1
+        for rel_path in (indexed | set(stamps)) - on_disk:
+            path = self.vault_path / rel_path
+            if not path.exists():
+                self._resolver_mark(path)
+                self._delete_file(path)
+                removed += 1
+        logger.info(
+            f"Rescan: {queued} files queued, {removed} removed from the index, "
+            f"{adopted} verified by content"
+        )
 
     def on_created(self, event: FileSystemEvent):
         """Handle file creation."""
@@ -526,11 +625,13 @@ class VaultWatcher:
             indexer_config=_config.indexer,
         )
 
-        observer = Observer()
+        observer = DropAwareObserver()
         observer.schedule(self._handler, str(self.vault_path), recursive=True)
         observer.start()
         self._observer = observer
         self._running = True
+        # Pick up changes made while the watcher was not running.
+        self._handler.request_rescan()
 
         # Start health check thread
         self._health_thread = threading.Thread(target=self._health_check_loop, daemon=True)

@@ -69,6 +69,14 @@ class VectorStore:
             CREATE INDEX IF NOT EXISTS idx_links_target
             ON links(target_path)
         """)
+        # When each file was last indexed by the watcher, as the
+        # file's change stamp, so a scan can tell which files changed since.
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS file_stamps (
+                file_path TEXT PRIMARY KEY,
+                stamp REAL NOT NULL
+            )
+        """)
         self.db.commit()
 
     def _try_load_vec_table(self) -> None:
@@ -149,6 +157,42 @@ class VectorStore:
                 self.db.execute(f"DELETE FROM chunks WHERE id IN ({placeholders})", ids)
             self.db.execute("DELETE FROM links WHERE source_path = ?", (file_path,))
             self.db.commit()
+
+    def indexed_files(self) -> set:
+        """Paths of all files that have chunks in the index."""
+        with self._lock:
+            return {row[0] for row in self.db.execute("SELECT DISTINCT file_path FROM chunks")}
+
+    def file_stamps(self) -> dict:
+        """Change stamp each file had when the watcher last indexed it."""
+        with self._lock:
+            return dict(self.db.execute("SELECT file_path, stamp FROM file_stamps"))
+
+    def set_file_stamp(self, file_path: str, stamp: float) -> None:
+        with self._lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO file_stamps (file_path, stamp) VALUES (?, ?)", (file_path, stamp)
+            )
+            self.db.commit()
+
+    def delete_file_stamp(self, file_path: str) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM file_stamps WHERE file_path = ?", (file_path,))
+            self.db.commit()
+
+    def has_same_chunks(self, file_path: str, chunks: List[Chunk]) -> bool:
+        """True if the index holds exactly these chunks for the file."""
+        want = set()
+        for chunk in chunks:
+            meta = self._prepare_metadata(chunk)
+            want.add((chunk.id, meta["heading"], meta["heading_level"], meta["type"],
+                      meta.get("tags", ""), chunk.content))
+        with self._lock:
+            have = set(self.db.execute(
+                "SELECT id, heading, heading_level, type, tags, content FROM chunks WHERE file_path = ?",
+                (file_path,),
+            ))
+        return have == want
 
     def replace_links(self, source_path: str, target_paths: Sequence[str]) -> None:
         """Replace all outgoing links for a source note."""

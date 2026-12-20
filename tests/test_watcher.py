@@ -1,5 +1,8 @@
-"""Watcher tests: one cached link resolver and one worker thread."""
+"""Watcher tests: one cached link resolver, one worker thread, and catching up
+from disk after the system dropped file events and at startup."""
+import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -7,9 +10,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from watchdog.events import EventsLostEvent
+
+import obsidian_rag.watcher as watcher_module
 from obsidian_rag.indexer import IndexerConfig
 from obsidian_rag.store import VectorStore
-from obsidian_rag.watcher import DebouncedHandler, NoteEventHandler
+from obsidian_rag.watcher import DebouncedHandler, NoteEventHandler, RetryQueue, VaultWatcher
 
 
 class FakeEmbedder:
@@ -214,6 +220,232 @@ class ResolverReuse(HandlerCase):
         self.handler._index_file(a)
         self.assertEqual(self.links("a.md"), ["newdir/m.md"])
         self.assertEqual(self.walks, 2)
+
+
+class RescanCase(HandlerCase):
+    """Shared by the tests of comparing the vault with the index."""
+
+    def setUp(self):
+        super().setUp()
+        self.finished = []  # names of files whose indexing has finished
+        self.track(self.handler)
+
+    def track(self, handler):
+        real = handler._index_file
+
+        def tracked(path):
+            real(path)
+            self.finished.append(path.name)
+
+        handler._index_file = tracked
+
+    def new_handler(self, debounce_delay=0.05):
+        h = NoteEventHandler(
+            vault_path=self.vault, embedder=FakeEmbedder(), store=self.store,
+            debounce_delay=debounce_delay, indexer_config=IndexerConfig(),
+        )
+        self.addCleanup(h.shutdown)
+        self.track(h)
+        return h
+
+    def lose_events(self, handler=None):
+        self.finished.clear()
+        (handler or self.handler).dispatch(EventsLostEvent(str(self.vault), is_directory=True))
+
+    def wait_indexed(self, name):
+        self.wait_for(lambda: name in self.finished, f"{name} was not reindexed")
+
+    def wait_for(self, condition, message, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if condition():
+                return
+            time.sleep(0.01)
+        self.fail(message)
+
+    def text(self, rel):
+        return " ".join(c["content"] for c in self.store.get_by_file(rel))
+
+
+class LostEvents(RescanCase):
+    """The system dropped events (FSEvents: MustScanSubDirs): the watcher catches up from disk."""
+
+    def test_file_changed_without_an_event_is_reindexed(self):
+        a = self.write("a.md", "# A\n\nold text\n")
+        self.handler._index_file(a)
+        a.write_text("# A\n\nnew text\n", encoding="utf-8")
+        self.lose_events()
+        self.wait_indexed("a.md")
+        self.assertIn("new text", self.text("a.md"))
+
+    def test_file_created_without_an_event_is_indexed(self):
+        self.write("sub/b.md", "# B\n\ntext\n")
+        self.lose_events()
+        self.wait_indexed("b.md")
+        self.assertTrue(self.store.get_by_file("sub/b.md"))
+
+    def test_file_deleted_without_an_event_leaves_the_index(self):
+        a = self.write("a.md", "# A\n\ntext\n")
+        self.handler._index_file(a)
+        a.unlink()
+        self.lose_events()
+        self.wait_for(
+            lambda: not self.store.get_by_file("a.md") and "a.md" not in self.store.file_stamps(),
+            "the deleted file is still in the index")
+
+    def test_file_created_without_an_event_becomes_a_link_target(self):
+        a = self.write("a.md", "# A\n\nsee [[b]]\n")
+        self.handler._index_file(a)
+        self.write("b.md", "# B\n\ntext\n")
+        self.lose_events()
+        self.wait_indexed("b.md")
+        self.handler._index_file(a)
+        self.assertEqual(self.links("a.md"), ["b.md"])
+
+    def test_files_indexed_in_their_current_state_are_not_embedded_again(self):
+        for name in ("a", "b"):
+            self.handler._index_file(self.write(f"{name}.md", f"# {name}\n\ntext {name}\n"))
+        embedder = self.handler.indexer.embedder
+        before = len(embedder.texts)
+        self.write("c.md", "# c\n\ntext c\n")
+        self.lose_events()
+        self.wait_indexed("c.md")
+        self.assertTrue(self.store.get_by_file("c.md"))
+        self.assertEqual(len(embedder.texts), before + 1, "unchanged files were embedded again")
+
+    def test_after_restart_file_changed_shortly_before_the_loss_is_reindexed(self):
+        a = self.write("a.md", "# A\n\nold text\n")
+        self.handler._index_file(a)
+        restarted = self.new_handler()
+        a.write_text("# A\n\nnew text\n", encoding="utf-8")
+        self.lose_events(restarted)
+        self.wait_indexed("a.md")
+        self.assertIn("new text", self.text("a.md"))
+
+    def test_excluded_file_is_not_indexed_by_the_rescan(self):
+        self.write(".obsidian/x.md", "# X\n\ninternal\n")
+        self.write("c.md", "# c\n\ntext c\n")
+        self.lose_events()
+        self.wait_indexed("c.md")
+        self.assertTrue(self.store.get_by_file("c.md"))
+        self.assertEqual(self.store.get_by_file(".obsidian/x.md"), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "FSEvents is macOS only")
+    def test_fsevents_dropped_flag_is_reported_as_events_lost(self):
+        from watchdog.observers.api import EventQueue, ObservedWatch
+
+        queue = EventQueue()
+        emitter = watcher_module.DropAwareEmitter(queue, ObservedWatch(str(self.vault), recursive=True))
+        flags = dict.fromkeys(
+            ("is_created", "is_removed", "is_modified", "is_renamed", "is_root_changed",
+             "is_inode_meta_mod", "is_xattr_mod", "is_owner_change", "is_kernel_dropped"), False)
+        native = SimpleNamespace(path=str(self.vault), inode=os.stat(self.vault).st_ino,
+                                 must_scan_subdirs=True, is_user_dropped=True, **flags)
+        emitter.queue_events(1.0, [native])
+        queued, _watch = queue.get_nowait()
+        self.assertIsInstance(queued, EventsLostEvent)
+        self.assertEqual(queued.src_path, str(self.vault))
+
+    @unittest.skipUnless(sys.platform == "darwin", "FSEvents is macOS only")
+    def test_ordinary_fsevents_batch_reports_no_loss(self):
+        from watchdog.observers.api import EventQueue, ObservedWatch
+
+        f = self.write("a.md", "# A\n")
+        queue = EventQueue()
+        emitter = watcher_module.DropAwareEmitter(queue, ObservedWatch(str(self.vault), recursive=True))
+        flags = dict.fromkeys(
+            ("is_removed", "is_renamed", "is_root_changed", "is_inode_meta_mod", "is_xattr_mod",
+             "is_owner_change", "is_kernel_dropped", "is_user_dropped", "must_scan_subdirs"), False)
+        native = SimpleNamespace(path=str(f), inode=os.stat(f).st_ino, is_created=True,
+                                 is_modified=True, is_directory=False, **flags)
+        emitter.queue_events(1.0, [native])
+        kinds = []
+        while not queue.empty():
+            kinds.append(type(queue.get_nowait()[0]).__name__)
+        self.assertNotIn("EventsLostEvent", kinds)
+        self.assertIn("FileCreatedEvent", kinds)
+
+
+class StartupScan(RescanCase):
+    """At startup the watcher compares the vault with the index, using the stored file stamps."""
+
+    def queued_by_scan(self, handler=None):
+        """Files the scan queues (the delay is long, so none of them runs)."""
+        handler = handler or self.new_handler(debounce_delay=60)
+        handler._rescan()
+        return sorted(Path(k).name for k in handler.debouncer._pending if k != watcher_module.RESCAN_KEY)
+
+    def forget_stamps(self):
+        """An index built by a version that kept no stamps."""
+        self.store.db.execute("DELETE FROM file_stamps")
+        self.store.db.commit()
+
+    def test_scan_queues_files_changed_or_created_while_the_service_was_down(self):
+        a = self.write("a.md", "# A\n\nold text\n")
+        self.handler._index_file(a)
+        self.handler._index_file(self.write("b.md", "# B\n\ntext\n"))
+        a.write_text("# A\n\nnew text\n", encoding="utf-8")
+        self.write("c.md", "# C\n\ntext\n")
+        self.assertEqual(self.queued_by_scan(), ["a.md", "c.md"])
+
+    def test_scan_removes_file_deleted_while_the_service_was_down(self):
+        a = self.write("a.md", "# A\n\ntext\n")
+        self.handler._index_file(a)
+        a.unlink()
+        self.assertEqual(self.queued_by_scan(), [])
+        self.assertEqual(self.store.get_by_file("a.md"), [])
+        self.assertNotIn("a.md", self.store.file_stamps())
+
+    def test_first_scan_adopts_an_index_built_without_stamps(self):
+        for name in ("a", "b"):
+            self.handler._index_file(self.write(f"{name}.md", f"# {name}\n\ntext {name}\n"))
+        self.forget_stamps()
+        self.assertEqual(self.queued_by_scan(), [], "notes whose index is current must not be reindexed")
+        self.assertEqual(sorted(self.store.file_stamps()), ["a.md", "b.md"])
+
+    def test_first_scan_queues_file_whose_index_entry_is_stale(self):
+        a = self.write("a.md", "# A\n\nold text\n")
+        self.handler._index_file(a)
+        self.handler._index_file(self.write("b.md", "# B\n\ntext\n"))
+        self.forget_stamps()
+        a.write_text("# A\n\nnew text\n", encoding="utf-8")
+        self.assertEqual(self.queued_by_scan(), ["a.md"])
+
+    def test_first_scan_queues_file_whose_frontmatter_tags_changed(self):
+        a = self.write("a.md", "---\ntags: [old]\n---\n# A\n\ntext\n")
+        self.handler._index_file(a)
+        self.forget_stamps()
+        a.write_text("---\ntags: [new]\n---\n# A\n\ntext\n", encoding="utf-8")
+        self.assertEqual(self.queued_by_scan(), ["a.md"])
+
+    def test_scan_queues_file_that_lost_its_index_entry(self):
+        self.handler._index_file(self.write("a.md", "# A\n\ntext\n"))
+        self.store.clear()
+        self.assertEqual(self.queued_by_scan(), ["a.md"])
+
+    def test_watcher_start_requests_a_scan(self):
+        requested = []
+        real = NoteEventHandler.request_rescan
+
+        def recording(handler):
+            requested.append(handler)
+            real(handler)
+
+        NoteEventHandler.request_rescan = recording
+        self.addCleanup(setattr, NoteEventHandler, "request_rescan", real)
+        self.write("c.md", "# C\n\ntext\n")
+        w = VaultWatcher.__new__(VaultWatcher)
+        w.vault_path, w.provider, w.ollama_url = self.vault, "test", ""
+        w.embedder, w.store, w.debounce_delay = FakeEmbedder(), self.store, 0.05
+        w.retry_queue = RetryQueue()
+        w._observer = w._handler = w._health_thread = None
+        w._running = False
+        w.start()
+        self.addCleanup(w.stop)
+        self.assertEqual(requested, [w._handler])
+        # the stamp is written last, so indexing is over before the watcher stops
+        self.wait_for(lambda: "c.md" in self.store.file_stamps(), "the file created before startup was not indexed")
+        self.assertTrue(self.store.get_by_file("c.md"))
 
 
 class SingleWorker(unittest.TestCase):
