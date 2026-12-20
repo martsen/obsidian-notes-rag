@@ -126,38 +126,60 @@ class RetryQueue:
 
 
 class DebouncedHandler:
-    """Debounces file events to avoid processing rapid successive changes."""
+    """Debounces file events to avoid processing rapid successive changes.
+
+    One worker thread runs the callbacks one at a time. The
+    original started a threading.Timer per file, so a burst of N changed
+    files (git pull, mass edit) ran N callbacks at once on a shared HTTP
+    client and SQLite connection.
+    """
 
     def __init__(self, delay: float = 2.0):
         self.delay = delay
-        self._timers: dict[str, threading.Timer] = {}
-        self._lock = threading.Lock()
+        # key -> (due time, callback, args)
+        self._pending: dict[str, tuple] = {}
+        self._cond = threading.Condition()
+        self._worker: Optional[threading.Thread] = None
 
     def debounce(self, key: str, callback, *args):
-        """Schedule a callback after delay, canceling any pending call for the same key."""
-        with self._lock:
-            if key in self._timers:
-                self._timers[key].cancel()
+        """Schedule a callback after delay, replacing any pending call for the same key."""
+        with self._cond:
+            # Re-inserting moves the key to the end: with one delay for all,
+            # insertion order is due-time order and the first item is next.
+            self._pending.pop(key, None)
+            self._pending[key] = (time.monotonic() + self.delay, callback, args)
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._run, name="debounce-worker", daemon=True
+                )
+                self._worker.start()
+            if len(self._pending) == 1:
+                self._cond.notify()  # the worker only sleeps untimed when idle
 
-            timer = threading.Timer(self.delay, self._execute, args=(key, callback, args))
-            self._timers[key] = timer
-            timer.start()
-
-    def _execute(self, key: str, callback, args):
-        """Execute the callback and clean up."""
-        with self._lock:
-            self._timers.pop(key, None)
-        try:
-            callback(*args)
-        except Exception as e:
-            logger.error(f"Error in debounced callback for {key}: {e}")
+    def _run(self):
+        """Run due callbacks in due-time order, one at a time."""
+        while True:
+            with self._cond:
+                while True:
+                    if not self._pending:
+                        self._cond.wait()
+                        continue
+                    key = next(iter(self._pending))
+                    due, callback, args = self._pending[key]
+                    wait = due - time.monotonic()
+                    if wait <= 0:
+                        del self._pending[key]
+                        break
+                    self._cond.wait(timeout=wait)
+            try:
+                callback(*args)
+            except Exception as e:
+                logger.error(f"Error in debounced callback for {key}: {e}")
 
     def cancel_all(self):
-        """Cancel all pending timers."""
-        with self._lock:
-            for timer in self._timers.values():
-                timer.cancel()
-            self._timers.clear()
+        """Drop all pending callbacks."""
+        with self._cond:
+            self._pending.clear()
 
 
 class NoteEventHandler(FileSystemEventHandler):
@@ -199,6 +221,60 @@ class NoteEventHandler(FileSystemEventHandler):
         )
         # the watcher must honour extra_exclude_patterns merged by the indexer
         self.exclude_patterns = self.indexer.exclude_patterns
+        # the link resolver is built once and kept current from
+        # file events; the original rebuilt it (a full vault walk) per file.
+        # Event handlers only record the path: any real work there slows event
+        # intake, and FSEvents drops events for a slow consumer.
+        self._resolver = None
+        self._resolver_gen = 0        # bumped when the cached resolver is stale
+        self._resolver_built_gen = -1
+        self._resolver_dirty: set[Path] = set()  # paths to re-check on next use
+        self._resolver_lock = threading.Lock()
+        self._resolver_build_lock = threading.Lock()  # one build at a time
+
+    def _get_resolver(self):
+        """Return the cached link resolver, brought up to date."""
+        with self._resolver_build_lock:
+            with self._resolver_lock:
+                resolver = self._resolver
+                gen = self._resolver_gen
+                fresh = resolver is not None and self._resolver_built_gen == gen
+            if not fresh:
+                resolver = self.indexer.build_resolver()
+            with self._resolver_lock:
+                dirty, self._resolver_dirty = self._resolver_dirty, set()
+            for path in dirty:
+                self._resolver_refresh(resolver, path)
+            with self._resolver_lock:
+                self._resolver = resolver
+                self._resolver_built_gen = gen
+            return resolver
+
+    def _resolver_refresh(self, resolver, path: Path):
+        """Make one path's presence in the resolver match the file system."""
+        try:
+            rel_path = path.relative_to(self.vault_path)
+        except ValueError:
+            return
+        if (
+            path.exists()
+            and not self._should_ignore(path)
+            and self.indexer.is_indexable(rel_path)
+        ):
+            resolver.add(str(rel_path))
+        else:
+            resolver.discard(str(rel_path))
+
+    def _invalidate_resolver(self):
+        """Force a rebuild on next use (directory-level changes)."""
+        with self._resolver_lock:
+            self._resolver_gen += 1
+
+    def _resolver_mark(self, path: Path):
+        """Note that a file appeared or went away; checked on next use."""
+        if path.suffix == ".md":
+            with self._resolver_lock:
+                self._resolver_dirty.add(path)
 
     def _should_ignore(self, path: Path) -> bool:
         """Check if a path should be ignored based on exclude patterns."""
@@ -235,20 +311,24 @@ class NoteEventHandler(FileSystemEventHandler):
 
         rel_path = self._get_relative_path(path)
         logger.info(f"Indexing: {rel_path}")
+        # a file can reach indexing without a create event (coalesced events)
+        self._resolver_mark(path)
 
         try:
-            # Delete existing chunks for this file
-            self.store.delete_by_file(rel_path)
-
-            # Index the file
+            # Index the file first, then swap its chunks (the
+            # original deleted the old chunks before embedding, so a failed
+            # or interrupted embedding left the note out of the index).
             results = self.indexer.index_file(path)
+            self.store.delete_by_file(rel_path)
             if results:
                 chunks, embeddings = zip(*results)
                 self.store.upsert_batch(list(chunks), list(embeddings))
                 logger.info(f"Indexed {len(chunks)} chunks from {rel_path}")
 
             # Refresh the file's outgoing link edges
-            self.store.replace_links(rel_path, sorted(self.indexer.file_links(path)))
+            self.store.replace_links(
+                rel_path, sorted(self.indexer.file_links(path, self._get_resolver()))
+            )
         except Exception as e:
             logger.error(f"Error indexing {rel_path}: {e}")
             # During a retry, let the caller requeue with an incremented attempt
@@ -278,11 +358,13 @@ class NoteEventHandler(FileSystemEventHandler):
     def on_created(self, event: FileSystemEvent):
         """Handle file creation."""
         if event.is_directory:
+            self._invalidate_resolver()
             return
         src_path = event.src_path
         if isinstance(src_path, bytes):
             src_path = src_path.decode()
         path = Path(src_path)
+        self._resolver_mark(path)
         self.debouncer.debounce(str(path), self._index_file, path)
 
     def on_modified(self, event: FileSystemEvent):
@@ -298,17 +380,20 @@ class NoteEventHandler(FileSystemEventHandler):
     def on_deleted(self, event: FileSystemEvent):
         """Handle file deletion."""
         if event.is_directory:
+            self._invalidate_resolver()
             return
         src_path = event.src_path
         if isinstance(src_path, bytes):
             src_path = src_path.decode()
         path = Path(src_path)
+        self._resolver_mark(path)
         # No need to debounce deletes
         self._delete_file(path)
 
     def on_moved(self, event: FileSystemEvent):
         """Handle file move/rename."""
         if event.is_directory:
+            self._invalidate_resolver()
             return
 
         # Delete old location
@@ -316,6 +401,7 @@ class NoteEventHandler(FileSystemEventHandler):
         if isinstance(src_path, bytes):
             src_path = src_path.decode()
         old_path = Path(src_path)
+        self._resolver_mark(old_path)
         self._delete_file(old_path)
 
         # Index new location
@@ -324,6 +410,7 @@ class NoteEventHandler(FileSystemEventHandler):
             if isinstance(dest_path, bytes):
                 dest_path = dest_path.decode()
             new_path = Path(dest_path)
+            self._resolver_mark(new_path)
             self.debouncer.debounce(str(new_path), self._index_file, new_path)
 
     def shutdown(self):

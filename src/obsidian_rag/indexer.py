@@ -610,25 +610,29 @@ class VaultIndexer:
                 self.exclude_patterns + self.config.extra_exclude_patterns
             ))
 
+    _EXCLUDED_DIRS = frozenset({
+        ".obsidian", ".trash", ".venv", "node_modules",
+        "__pycache__", ".git", "build", "dist",
+    })
+
+    def is_indexable(self, rel_path: Path) -> bool:
+        """Whether a vault-relative markdown path belongs to the index.
+
+        Extracted from iter_markdown_files so that the watcher
+        applies the same rule to single file events.
+        """
+        for part in rel_path.parts:
+            if part in self._EXCLUDED_DIRS or part.endswith(".egg-info"):
+                return False
+        for pattern in self.exclude_patterns:
+            if rel_path.match(pattern):
+                return False
+        return True
+
     def iter_markdown_files(self) -> Iterator[Path]:
         """Iterate over all markdown files in the vault."""
-        _excluded_dirs = {
-            ".obsidian", ".trash", ".venv", "node_modules",
-            "__pycache__", ".git", "build", "dist",
-        }
         for md_file in self.vault_path.rglob("*.md"):
-            rel_path = md_file.relative_to(self.vault_path)
-            skip = False
-            for part in rel_path.parts:
-                if part in _excluded_dirs or part.endswith(".egg-info"):
-                    skip = True
-                    break
-            if not skip:
-                for pattern in self.exclude_patterns:
-                    if rel_path.match(pattern):
-                        skip = True
-                        break
-            if not skip:
+            if self.is_indexable(md_file.relative_to(self.vault_path)):
                 yield md_file
 
     def index_file(self, file_path: Path) -> List[Tuple[Chunk, List[float]]]:

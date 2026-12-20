@@ -43,6 +43,31 @@ class LinkResolver:
             self._by_name.setdefault(name, []).append(p)
             self._by_name_ci.setdefault(name.lower(), []).append(p)
 
+    def add(self, md_path: str) -> None:
+        """Register one markdown file (incremental update)."""
+        p = md_path.replace("\\", "/")
+        if p in self.paths:
+            return
+        self.paths.add(p)
+        name = posixpath.splitext(posixpath.basename(p))[0]
+        # copy-on-write: readers in other threads never see a list mid-change
+        self._by_name[name] = self._by_name.get(name, []) + [p]
+        self._by_name_ci[name.lower()] = self._by_name_ci.get(name.lower(), []) + [p]
+
+    def discard(self, md_path: str) -> None:
+        """Forget one markdown file (incremental update)."""
+        p = md_path.replace("\\", "/")
+        if p not in self.paths:
+            return
+        self.paths.discard(p)
+        name = posixpath.splitext(posixpath.basename(p))[0]
+        for index, key in ((self._by_name, name), (self._by_name_ci, name.lower())):
+            rest = [x for x in index.get(key, []) if x != p]
+            if rest:
+                index[key] = rest
+            else:
+                index.pop(key, None)
+
     def resolve_name(self, name: str) -> Optional[str]:
         """Resolve a wikilink target (note name or vault-relative path)."""
         name = name.strip().strip("/")
