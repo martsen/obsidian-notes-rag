@@ -66,7 +66,11 @@ def get_store() -> VectorStore:
     global _store
     if _store is None:
         config = get_config()
-        _store = VectorStore(data_path=config.get_data_path())
+        store = VectorStore(data_path=config.get_data_path())
+        # Raises if the index was built with another model than the configured one;
+        # nothing is kept then, so the next call checks again.
+        store.bind_embedding_model(get_embedder().model_id)
+        _store = store
     return _store
 
 

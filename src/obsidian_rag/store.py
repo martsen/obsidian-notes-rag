@@ -17,6 +17,10 @@ from .indexer import Chunk
 DEFAULT_DIM = 768
 
 
+class EmbeddingModelMismatch(Exception):
+    """The index holds vectors of another model than the one in use."""
+
+
 def _serialize_f32(vec: Sequence[float]) -> bytes:
     """Serialize a list of floats to a compact bytes format for sqlite-vec."""
     return struct.pack(f"{len(vec)}f", *vec)
@@ -77,7 +81,39 @@ class VectorStore:
                 stamp REAL NOT NULL
             )
         """)
+        # Facts about the index itself, such as the model its vectors came from.
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
         self.db.commit()
+
+    def get_embedding_model(self) -> Optional[str]:
+        """The model this index was built with, or None if it was never recorded."""
+        with self._lock:
+            row = self.db.execute("SELECT value FROM index_meta WHERE key = 'embedding_model'").fetchone()
+        return row[0] if row else None
+
+    def bind_embedding_model(self, model_id: str) -> None:
+        """Record the model in use, or refuse it if the index was built with another.
+
+        Two models with the same vector size mix without any error, and a query
+        embedded by one finds confident nonsense among the vectors of the other.
+        An index from before models were recorded takes the first model it meets.
+        """
+        with self._lock:
+            row = self.db.execute("SELECT value FROM index_meta WHERE key = 'embedding_model'").fetchone()
+            if row is None:
+                self.db.execute("INSERT INTO index_meta (key, value) VALUES ('embedding_model', ?)", (model_id,))
+                self.db.commit()
+                return
+        if row[0] != model_id:
+            raise EmbeddingModelMismatch(
+                f"The index at {self.db_path} was built with {row[0]}, but the model in use is {model_id}. "
+                "Switch back to that model, or rebuild the index with `obsidian-notes-rag index --clear`."
+            )
 
     def _try_load_vec_table(self) -> None:
         """Try to detect the dimension from an existing vec table."""
@@ -317,6 +353,7 @@ class VectorStore:
         with self._lock:
             self.db.execute("DELETE FROM chunks")
             self.db.execute("DELETE FROM links")
+            self.db.execute("DELETE FROM index_meta WHERE key = 'embedding_model'")
             if self._dim is not None:
                 self.db.execute("DROP TABLE IF EXISTS chunks_vec")
                 self._dim = None

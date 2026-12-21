@@ -250,3 +250,27 @@ async def test_reindex_without_vault_path_returns_error(fakes):
         result = await client.call_tool("reindex", {})
 
     assert "error" in text_result(result)
+
+
+def test_server_refuses_an_index_built_with_another_model(monkeypatch, tmp_path):
+    from obsidian_rag.store import EmbeddingModelMismatch, VectorStore
+
+    built = VectorStore(data_path=str(tmp_path))
+    built.bind_embedding_model("ollama:bge-m3:latest")
+    built.db.close()
+    config = Config(provider="lmstudio", data_path=str(tmp_path), lmstudio_model="giga-embeddings-instruct-480m")
+    monkeypatch.setattr(server, "_config", config)
+    monkeypatch.setattr(server, "_embedder", None)
+    monkeypatch.setattr(server, "_store", None)
+
+    with pytest.raises(EmbeddingModelMismatch):
+        server.get_store()
+
+
+def test_server_records_its_model_in_a_new_index(monkeypatch, tmp_path):
+    config = Config(provider="lmstudio", data_path=str(tmp_path), lmstudio_model="giga-embeddings-instruct-480m")
+    monkeypatch.setattr(server, "_config", config)
+    monkeypatch.setattr(server, "_embedder", None)
+    monkeypatch.setattr(server, "_store", None)
+
+    assert server.get_store().get_embedding_model() == "lmstudio:giga-embeddings-instruct-480m"

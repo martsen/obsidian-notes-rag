@@ -561,6 +561,8 @@ class VaultWatcher:
 
         self.embedder = create_embedder(provider=provider, model=model, base_url=base_url, api_key=api_key)
         self.store = VectorStore(data_path=data_path)
+        # Raises if the index was built with another model than the configured one.
+        self.store.bind_embedding_model(self.embedder.model_id)
         self.debounce_delay = debounce_delay
         self.retry_queue = RetryQueue()
 

@@ -562,3 +562,33 @@ class ExcludePatterns(unittest.TestCase):
         self.addCleanup(handler.shutdown)
         self.assertTrue(handler._should_ignore(vault / "drafts" / "x.md"))
         self.assertFalse(handler._should_ignore(vault / "notes" / "x.md"))
+
+
+class EmbeddingModelGuard(unittest.TestCase):
+    def test_watcher_refuses_an_index_built_with_another_model(self):
+        from obsidian_rag.store import EmbeddingModelMismatch
+        from obsidian_rag.watcher import VaultWatcher
+
+        tmp = Path(tempfile.mkdtemp(prefix="onr-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "vault").mkdir()
+        built = VectorStore(data_path=str(tmp / "data"))
+        built.bind_embedding_model("ollama:bge-m3:latest")
+        built.db.close()
+
+        with self.assertRaises(EmbeddingModelMismatch):
+            VaultWatcher(vault_path=str(tmp / "vault"), data_path=str(tmp / "data"), provider="lmstudio",
+                         lmstudio_url="http://127.0.0.1:9", model="giga-embeddings-instruct-480m")
+
+    def test_watcher_records_its_model_in_a_new_index(self):
+        from obsidian_rag.watcher import VaultWatcher
+
+        tmp = Path(tempfile.mkdtemp(prefix="onr-test-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "vault").mkdir()
+
+        watcher = VaultWatcher(vault_path=str(tmp / "vault"), data_path=str(tmp / "data"), provider="lmstudio",
+                               lmstudio_url="http://127.0.0.1:9", model="giga-embeddings-instruct-480m")
+        self.addCleanup(watcher.store.db.close)
+
+        self.assertEqual(watcher.store.get_embedding_model(), "lmstudio:giga-embeddings-instruct-480m")

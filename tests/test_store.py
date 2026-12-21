@@ -291,3 +291,37 @@ class TestThreadSafety:
 
         assert errors == [], f"Concurrent upserts failed: {errors}"
         assert store.get_stats()["count"] == num_threads
+
+
+class TestEmbeddingModel:
+    """An index holds vectors of one model; another model's query against it
+    returns confident nonsense when both models have the same vector size."""
+
+    def test_new_index_takes_the_first_model_and_accepts_it_again(self, tmp_path):
+        VectorStore(data_path=str(tmp_path)).bind_embedding_model("ollama:bge-m3")
+        reopened = VectorStore(data_path=str(tmp_path))
+        reopened.bind_embedding_model("ollama:bge-m3")
+        assert reopened.get_embedding_model() == "ollama:bge-m3"
+
+    def test_another_model_is_refused_and_both_are_named(self, tmp_path):
+        from obsidian_rag.store import EmbeddingModelMismatch
+
+        VectorStore(data_path=str(tmp_path)).bind_embedding_model("ollama:bge-m3")
+        with pytest.raises(EmbeddingModelMismatch) as e:
+            VectorStore(data_path=str(tmp_path)).bind_embedding_model("lmstudio:giga")
+        assert "ollama:bge-m3" in str(e.value) and "lmstudio:giga" in str(e.value)
+        assert VectorStore(data_path=str(tmp_path)).get_embedding_model() == "ollama:bge-m3"
+
+    def test_index_built_before_models_were_recorded_takes_the_first_one(self, store):
+        store.upsert(make_chunk("c1", "Hello", "a.md"), [1.0, 0.0, 0.0, 0.0])
+        assert store.get_embedding_model() is None
+        store.bind_embedding_model("ollama:bge-m3")
+        assert store.get_embedding_model() == "ollama:bge-m3"
+
+    def test_clearing_the_index_forgets_the_model(self, store):
+        store.bind_embedding_model("ollama:bge-m3")
+        store.upsert(make_chunk("c1", "Hello", "a.md"), [1.0, 0.0, 0.0, 0.0])
+        store.clear()
+        assert store.get_embedding_model() is None
+        store.bind_embedding_model("lmstudio:giga")
+        assert store.get_embedding_model() == "lmstudio:giga"

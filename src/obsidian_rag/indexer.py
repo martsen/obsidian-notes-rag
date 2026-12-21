@@ -364,6 +364,24 @@ def _generate_chunk_id(
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
+def task_prefix(model: str, task_type: str) -> str:
+    """The text a model expects before a query or a document, if any."""
+    model = model.lower()
+    if "nomic" in model:
+        if task_type == "search_document":
+            return "search_document: "
+        elif task_type == "search_query":
+            return "search_query: "
+    elif "qwen" in model:
+        if task_type == "search_query":
+            return "Query: "
+    elif "giga-embeddings" in model:
+        # Instruction before a query, nothing before a document (model card).
+        if task_type == "search_query":
+            return "Instruct: Given a query, retrieve relevant passages\nQuery: "
+    return ""
+
+
 class OpenAIEmbedder:
     """Generate embeddings using OpenAI API."""
 
@@ -379,6 +397,11 @@ class OpenAIEmbedder:
     def embed_batch(self, texts: List[str]) -> List[List[float]]:
         response = self.client.embeddings.create(input=texts, model=self.model)
         return [item.embedding for item in response.data]
+
+    @property
+    def model_id(self) -> str:
+        """Which model's vectors this embedder produces; an index holds one."""
+        return f"openai:{self.model}"
 
     def close(self):
         pass
@@ -401,17 +424,12 @@ class OllamaEmbedder:
         self.client = httpx.Client(timeout=60.0, headers=headers)
 
     def _get_prefix(self, task_type: str) -> str:
-        """Get task-specific prefix for models that support them."""
-        model = self.model.lower()
-        if "nomic" in model:
-            if task_type == "search_document":
-                return "search_document: "
-            elif task_type == "search_query":
-                return "search_query: "
-        elif "qwen" in model:
-            if task_type == "search_query":
-                return "Query: "
-        return ""
+        return task_prefix(self.model, task_type)
+
+    @property
+    def model_id(self) -> str:
+        """Which model's vectors this embedder produces; an index holds one."""
+        return f"ollama:{self.model}"
 
     def embed(self, text: str, task_type: str = "search_document") -> List[float]:
         prefix = self._get_prefix(task_type)
@@ -448,16 +466,12 @@ class LMStudioEmbedder:
         self.client = httpx.Client(timeout=60.0, headers=headers)
 
     def _get_prefix(self, task_type: str) -> str:
-        model = self.model.lower()
-        if "nomic" in model:
-            if task_type == "search_document":
-                return "search_document: "
-            elif task_type == "search_query":
-                return "search_query: "
-        elif "qwen" in model:
-            if task_type == "search_query":
-                return "Query: "
-        return ""
+        return task_prefix(self.model, task_type)
+
+    @property
+    def model_id(self) -> str:
+        """Which model's vectors this embedder produces; an index holds one."""
+        return f"lmstudio:{self.model}"
 
     def embed(self, text: str, task_type: str = "search_document") -> List[float]:
         prefix = self._get_prefix(task_type)

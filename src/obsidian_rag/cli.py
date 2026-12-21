@@ -17,7 +17,7 @@ from .config import Config, load_config, save_config, get_config_path, get_data_
 from .indexer import create_embedder, VaultIndexer, is_ollama_running, get_ollama_models, is_lmstudio_running, get_lmstudio_models
 from .links import expand_neighbors
 from .server import run_server
-from .store import VectorStore
+from .store import EmbeddingModelMismatch, VectorStore
 from .watcher import VaultWatcher
 
 
@@ -37,6 +37,14 @@ def _note_preview(store: VectorStore, path: str, max_len: int = 200) -> str:
         return "(not indexed)"
     content = chunks[0]["content"]
     return content[:max_len] + "..." if len(content) > max_len else content
+
+def _bind_model(store: VectorStore, embedder) -> None:
+    """Stop with a readable message if the index was built with another model."""
+    try:
+        store.bind_embedding_model(embedder.model_id)
+    except EmbeddingModelMismatch as e:
+        raise click.ClickException(str(e))
+
 
 def _require_vault(ctx) -> str:
     """Return the configured vault path or exit with guidance."""
@@ -408,6 +416,7 @@ def index(ctx, clear, path_filter):
     if clear:
         click.echo("Clearing existing index...")
         store.clear()
+    _bind_model(store, embedder)
 
     # Count files first
     files = list(indexer.iter_markdown_files())
@@ -495,6 +504,7 @@ def search(ctx, query, limit, note_type, expand, expand_limit):
     # Initialize components
     embedder = create_embedder(provider=provider, model=model, base_url=base_url, api_key=api_key)
     store = VectorStore(data_path=data_path)
+    _bind_model(store, embedder)
 
     # Generate query embedding
     click.echo(f"Searching for: {query}\n")
@@ -585,6 +595,7 @@ def similar(ctx, note_path, limit):
 
     embedder = create_embedder(provider=provider, model=model, base_url=base_url, api_key=api_key)
     store = VectorStore(data_path=data_path)
+    _bind_model(store, embedder)
 
     click.echo(f"Finding notes similar to: {note_path}\n")
     results = store.get_by_file(note_path)
@@ -656,6 +667,7 @@ def context(ctx, note_path, limit):
 
     embedder = create_embedder(provider=provider, model=model, base_url=base_url, api_key=api_key)
     store = VectorStore(data_path=data_path)
+    _bind_model(store, embedder)
 
     click.echo(f"Getting context for: {note_path}\n")
     results = store.get_by_file(note_path)

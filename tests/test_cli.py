@@ -83,3 +83,38 @@ class TestRootAlias:
             main, ["--root", str(tmp_path), "--data", str(tmp_path), "stats"]
         )
         assert result.exit_code == 0, result.output
+
+
+class TestEmbeddingModelGuard:
+    def test_search_with_another_model_than_the_index_was_built_with_is_refused(self, tmp_path):
+        from obsidian_rag.store import VectorStore
+
+        VectorStore(data_path=str(tmp_path)).bind_embedding_model("ollama:bge-m3:latest")
+        runner = CliRunner()
+        with patch("obsidian_rag.cli.create_embedder") as mock_embedder:
+            embedder = MagicMock()
+            embedder.model_id = "lmstudio:giga-embeddings-instruct-480m"
+            mock_embedder.return_value = embedder
+
+            result = runner.invoke(main, ["--data", str(tmp_path), "search", "anything"])
+
+        assert result.exit_code != 0
+        assert "ollama:bge-m3:latest" in result.output
+        assert "lmstudio:giga-embeddings-instruct-480m" in result.output
+        embedder.embed.assert_not_called()
+
+    def test_search_with_the_model_of_the_index_runs(self, tmp_path):
+        from obsidian_rag.store import VectorStore
+
+        VectorStore(data_path=str(tmp_path)).bind_embedding_model("ollama:bge-m3:latest")
+        runner = CliRunner()
+        with patch("obsidian_rag.cli.create_embedder") as mock_embedder:
+            embedder = MagicMock()
+            embedder.model_id = "ollama:bge-m3:latest"
+            embedder.embed.return_value = [0.1, 0.2, 0.3, 0.4]
+            mock_embedder.return_value = embedder
+
+            result = runner.invoke(main, ["--data", str(tmp_path), "search", "anything"])
+
+        assert result.exit_code == 0, result.output
+        embedder.embed.assert_called_once()
