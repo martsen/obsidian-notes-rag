@@ -14,7 +14,7 @@ import time
 import setproctitle
 from collections import deque
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 # Log rotation settings
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB per log file
@@ -24,13 +24,6 @@ import httpx
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
-
-try:  # FSEvents drop reporting, see DropAwareEmitter
-    from watchdog.events import EventsLostEvent
-    from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT
-    from watchdog.observers.fsevents import FSEventsEmitter, FSEventsObserver
-except ImportError:  # not macOS, or a watchdog without EventsLostEvent
-    FSEventsEmitter = None
 
 from .config import load_config
 from .indexer import chunk_markdown, create_embedder, Embedder, VaultIndexer, IndexerConfig
@@ -66,8 +59,15 @@ logger = logging.getLogger(__name__)
 # start, for changes made while the watcher was not running.
 RESCAN_KEY = "\0rescan"  # debounce key of the catch-up scan; not a file path
 
-if FSEventsEmitter is None:
-    DropAwareObserver = Observer
+# Observer the watcher starts: the drop-aware one where FSEvents is available.
+make_observer: Callable[[], BaseObserver] = Observer
+
+try:
+    from watchdog.events import EventsLostEvent
+    from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT
+    from watchdog.observers.fsevents import FSEventsEmitter, FSEventsObserver
+except ImportError:  # not macOS, or a watchdog without EventsLostEvent
+    pass
 else:
     class DropAwareEmitter(FSEventsEmitter):
         """FSEvents emitter that reports events dropped by the system."""
@@ -82,6 +82,8 @@ else:
 
         def __init__(self):
             BaseObserver.__init__(self, DropAwareEmitter, timeout=DEFAULT_OBSERVER_TIMEOUT)
+
+    make_observer = DropAwareObserver
 
 
 def _change_stamp(path: Path) -> float:
@@ -625,7 +627,7 @@ class VaultWatcher:
             indexer_config=_config.indexer,
         )
 
-        observer = DropAwareObserver()
+        observer = make_observer()
         observer.schedule(self._handler, str(self.vault_path), recursive=True)
         observer.start()
         self._observer = observer

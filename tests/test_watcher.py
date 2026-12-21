@@ -423,6 +423,22 @@ class StartupScan(RescanCase):
         self.store.clear()
         self.assertEqual(self.queued_by_scan(), ["a.md"])
 
+    def start_watcher(self):
+        w = VaultWatcher.__new__(VaultWatcher)
+        w.vault_path, w.provider, w.ollama_url = self.vault, "test", ""
+        w.embedder, w.store, w.debounce_delay = FakeEmbedder(), self.store, 0.05
+        w.retry_queue = RetryQueue()
+        w._observer = w._handler = w._health_thread = None
+        w._running = False
+        w.start()
+        self.addCleanup(w.stop)
+        return w
+
+    @unittest.skipUnless(sys.platform == "darwin", "FSEvents is macOS only")
+    def test_watcher_watches_with_the_observer_that_reports_dropped_events(self):
+        w = self.start_watcher()
+        self.assertIsInstance(w._observer, watcher_module.DropAwareObserver)
+
     def test_watcher_start_requests_a_scan(self):
         requested = []
         real = NoteEventHandler.request_rescan
@@ -434,14 +450,7 @@ class StartupScan(RescanCase):
         NoteEventHandler.request_rescan = recording
         self.addCleanup(setattr, NoteEventHandler, "request_rescan", real)
         self.write("c.md", "# C\n\ntext\n")
-        w = VaultWatcher.__new__(VaultWatcher)
-        w.vault_path, w.provider, w.ollama_url = self.vault, "test", ""
-        w.embedder, w.store, w.debounce_delay = FakeEmbedder(), self.store, 0.05
-        w.retry_queue = RetryQueue()
-        w._observer = w._handler = w._health_thread = None
-        w._running = False
-        w.start()
-        self.addCleanup(w.stop)
+        w = self.start_watcher()
         self.assertEqual(requested, [w._handler])
         # the stamp is written last, so indexing is over before the watcher stops
         self.wait_for(lambda: "c.md" in self.store.file_stamps(), "the file created before startup was not indexed")
