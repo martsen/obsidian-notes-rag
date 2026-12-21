@@ -39,6 +39,9 @@ class IndexerConfig:
     preserve_latex_blocks: bool = False
     preserve_code_blocks: bool = True
     similarity_threshold: float = 0.10
+    # Add one chunk per note made of its title and frontmatter description,
+    # so a query about the note's topic can find it by that summary.
+    page_card: bool = False
     default_search_limit: int = 10
     default_similar_limit: int = 5
     default_context_limit: int = 5
@@ -65,6 +68,7 @@ class IndexerConfig:
         defaults.preserve_latex_blocks = False
         defaults.preserve_code_blocks = True
         defaults.similarity_threshold = 0.10
+        defaults.page_card = False
         defaults.default_search_limit = 10
         defaults.default_similar_limit = 5
         defaults.default_context_limit = 5
@@ -86,6 +90,7 @@ class IndexerConfig:
         base.preserve_latex_blocks = False
         base.preserve_code_blocks = True
         base.similarity_threshold = 0.10
+        base.page_card = False
         base.default_search_limit = 10
         base.default_similar_limit = 5
         base.default_context_limit = 5
@@ -118,7 +123,7 @@ class IndexerConfig:
 _SERIALIZABLE_FIELDS = [
     "chunk_size", "chunk_overlap", "min_characters_per_chunk",
     "heading_split_depth", "preserve_latex_blocks", "preserve_code_blocks",
-    "similarity_threshold",
+    "similarity_threshold", "page_card",
     "default_search_limit", "default_similar_limit", "default_context_limit",
     "extra_exclude_patterns", "type_rules",
 ]
@@ -298,9 +303,10 @@ def chunk_markdown(
     cfg = config or _default_config
     frontmatter, body = parse_frontmatter(content)
     body = _strip_drawing_data(body, frontmatter)
+    card = _page_card(frontmatter, body, file_path) if cfg.page_card else None
 
     if not body.strip():
-        return []
+        return [_card_chunk(card, frontmatter, file_path, cfg)] if card else []
 
     protected_body = _protect_blocks(body, cfg)
 
@@ -312,13 +318,7 @@ def chunk_markdown(
     )
     chonkie_chunks = chunker.chunk(protected_body)
 
-    note_type = "note"
-    for prefix, mapped_type in sorted(
-        cfg.type_rules.items(), key=lambda kv: len(kv[0]), reverse=True
-    ):
-        if file_path.startswith(prefix):
-            note_type = mapped_type
-            break
+    note_type = _note_type(file_path, cfg)
 
     chunks = []
     for i, cc in enumerate(chonkie_chunks):
@@ -349,7 +349,43 @@ def chunk_markdown(
             metadata=meta,
         ))
 
+    if card:
+        chunks.insert(0, _card_chunk(card, frontmatter, file_path, cfg))
     return chunks
+
+
+def _page_card(frontmatter: Dict, body: str, file_path: str) -> Optional[Tuple[str, str]]:
+    """Title and text of the note's page card, or None when it has no description."""
+    if not isinstance(frontmatter, dict):
+        return None
+    description = frontmatter.get("description")
+    if not isinstance(description, str) or not description.strip():
+        return None
+    title = frontmatter.get("title")
+    if not isinstance(title, str) or not title.strip():
+        title = next((line[2:] for line in body.splitlines() if line.startswith("# ") and line[2:].strip()), None)
+    title = " ".join((title or Path(file_path).stem).split())
+    return title, f"{title}\n{' '.join(description.split())}"
+
+
+def _card_chunk(card: Tuple[str, str], frontmatter: Dict, file_path: str, cfg: IndexerConfig) -> Chunk:
+    title, text = card
+    return Chunk(
+        id=_generate_chunk_id(file_path, "page-card", text, -1),
+        content=text,
+        file_path=file_path,
+        heading=title,
+        heading_level=0,
+        metadata={**frontmatter, "type": _note_type(file_path, cfg), "file_path": file_path},
+    )
+
+
+def _note_type(file_path: str, cfg: IndexerConfig) -> str:
+    """Note type by the longest matching path prefix in ``type_rules``."""
+    for prefix, mapped_type in sorted(cfg.type_rules.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if file_path.startswith(prefix):
+            return mapped_type
+    return "note"
 
 
 def _generate_chunk_id(
