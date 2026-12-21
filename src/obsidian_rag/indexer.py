@@ -415,12 +415,14 @@ class OllamaEmbedder:
 
     def embed(self, text: str, task_type: str = "search_document") -> List[float]:
         prefix = self._get_prefix(task_type)
+        # /api/embed truncates a text longer than the model's context; the
+        # older /api/embeddings answers 500 for it.
         response = self.client.post(
-            f"{self.base_url}/api/embeddings",
-            json={"model": self.model, "prompt": f"{prefix}{text}"}
+            f"{self.base_url}/api/embed",
+            json={"model": self.model, "input": f"{prefix}{text}"}
         )
         response.raise_for_status()
-        return response.json()["embedding"]
+        return response.json()["embeddings"][0]
 
     def embed_batch(self, texts: List[str], task_type: str = "search_document") -> List[List[float]]:
         return [self.embed(text, task_type) for text in texts]
